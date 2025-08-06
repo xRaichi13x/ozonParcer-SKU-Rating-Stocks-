@@ -1,0 +1,246 @@
+import requests
+import pandas as pd
+from time import sleep
+from tqdm import tqdm  # Для отображения прогресс-бара
+
+# Конфигурация API Ozon
+CLIENT_ID = ""  # Идентификатор клиента
+API_KEY = ""  # API-ключ
+HEADERS = {
+    "Client-Id": CLIENT_ID,
+    "Api-Key": API_KEY,
+    "Content-Type": "application/json",  # Формат данных
+}
+
+
+def get_all_products():
+    """
+    Получает список всех товаров с marketplace Ozon
+    Возвращает список словарей с product_id и offer_id
+    """
+    products = []
+    last_id = ""  # Идентификатор для пагинации
+    limit = 1000  # Максимальное количество товаров за запрос
+
+    # Прогресс-бар для визуализации процесса
+    with tqdm(desc="[1/4] Получение списка товаров") as pbar:
+        while True:
+            # Формируем тело запроса
+            data = {
+                "filter": {},  # Без фильтров
+                "limit": limit,
+                "visibility": "ALL",  # Все товары включая архивные
+                "last_id": last_id,  # Для пагинации
+            }
+
+            # Отправляем запрос к API Ozon
+            response = requests.post(
+                "https://api-seller.ozon.ru/v3/product/list",
+                headers=HEADERS,
+                json=data,
+                timeout=30,
+            )
+
+            # Обработка успешного ответа
+            if response.status_code == 200:
+                result = response.json()
+                items = result.get("result", {}).get("items", [])
+
+                # Прерываем цикл если товаров больше нет
+                if not items:
+                    break
+
+                # Собираем основные данные о товарах
+                for item in items:
+                    if item.get("product_id"):  # Проверяем наличие product_id
+                        products.append(
+                            {
+                                "product_id": str(item["product_id"]),
+                                "offer_id": str(item.get("offer_id", "")),
+                            }
+                        )
+
+                pbar.update(len(items))  # Обновляем прогресс-бар
+                last_id = result.get("result", {}).get("last_id", "")
+
+                # Прерываем цикл если достигнут конец списка
+                if not last_id:
+                    break
+            else:
+                # Обработка ошибок API
+                print(f"Ошибка {response.status_code}: {response.text}")
+                break
+
+            sleep(1)
+
+    return products
+
+
+def get_products_info(product_ids):
+    """
+    Получает детальную информацию о товарах по их product_id
+    Включая данные о складах и датах
+    """
+    products_info = []
+    chunk_size = 1000  # Лимит API на количество товаров в запросе
+
+    # Прогресс-бар для визуализации процесса
+    with tqdm(total=len(product_ids), desc="[2/4] Получение деталей товаров") as pbar:
+        # Разбиваем на чанки по 1000 товаров
+        for i in range(0, len(product_ids), chunk_size):
+            chunk = product_ids[i : i + chunk_size]
+            data = {"product_id": chunk}
+
+            # Запрос детальной информации
+            response = requests.post(
+                "https://api-seller.ozon.ru/v3/product/info/list",
+                headers=HEADERS,
+                json=data,
+                timeout=30,
+            )
+
+            if response.status_code == 200:
+                result = response.json()
+
+                # Обрабатываем каждый полученный товар
+                for item in result.get("items", []):
+                    # Инициализируем данные по складам
+                    ozon_stock = 0  # Количество на складе Ozon (FBO)
+                    our_stock = 0  # Количество на нашем складе (FBS)
+
+                    # Получаем данные о стоках если они есть
+                    if item.get("stocks") and item["stocks"].get("stocks"):
+                        for stock in item["stocks"]["stocks"]:
+                            if stock.get("source") == "fbo":
+                                ozon_stock = stock.get("present", 0)
+                            elif stock.get("source") == "fbs":
+                                our_stock = stock.get("present", 0)
+
+                    # Формируем полную информацию о товаре
+                    products_info.append(
+                        {
+                            "product_id": str(item.get("id", "")),
+                            "offer_id": item.get("offer_id", ""),
+                            "SKU OZON": (
+                                str(item["stocks"]["stocks"][0]["sku"])
+                                if item.get("stocks") and item["stocks"].get("stocks")
+                                else None
+                            ),
+                            "rating": None,
+                            "Дата создания": item.get("created_at", ""),
+                            "Дата обновления": item.get("updated_at", ""),
+                            "Склад OZON": ozon_stock,  # Остаток на складе Ozon
+                            "Наш склад": our_stock,  # Остаток на нашем складе
+                        }
+                    )
+            else:
+                print(f"Ошибка {response.status_code}: {response.text}")
+
+            pbar.update(len(chunk))  # Обновляем прогресс-бар
+            sleep(1)
+
+    return products_info
+
+
+def get_ratings(sku_list):
+    """
+    Получает рейтинги товаров по их SKU
+    Возвращает словарь {sku: rating}
+    """
+    ratings = {}
+    chunk_size = 100  # Лимит API на количество SKU в запросе
+
+    # Прогресс-бар для визуализации процесса
+    with tqdm(total=len(sku_list), desc="[3/4] Получение рейтингов") as pbar:
+        # Разбиваем на чанки по 100 SKU
+        for i in range(0, len(sku_list), chunk_size):
+            chunk = sku_list[i : i + chunk_size]
+            data = {"skus": chunk}
+
+            # Запрос рейтингов товаров
+            response = requests.post(
+                "https://api-seller.ozon.ru/v1/product/rating-by-sku",
+                headers=HEADERS,
+                json=data,
+                timeout=30,
+            )
+
+            # Обработка успешного ответа
+            if response.status_code == 200:
+                result = response.json()
+                # Сохраняем рейтинги для каждого товара
+                for product in result.get("products", []):
+                    sku = str(product.get("sku", ""))
+                    ratings[sku] = product.get("rating")
+            else:
+                print(f"Ошибка {response.status_code}: {response.text}")
+
+            pbar.update(len(chunk))
+            sleep(1.5)
+
+    return ratings
+
+
+def save_to_excel(products_info):
+    """
+    Сохраняет собранные данные в Excel файл
+    с заданным порядком колонок
+    """
+    # Создаем DataFrame из собранных данных
+    df = pd.DataFrame(products_info)
+
+    # Определяем порядок колонок в выходном файле
+    columns_order = [
+        "product_id",
+        "offer_id",
+        "SKU OZON",
+        "rating",
+        "Склад OZON",
+        "Наш склад",
+        "Дата создания",
+        "Дата обновления",
+    ]
+
+    # Сохраняем в Excel
+    df[columns_order].to_excel("Ozon_AllProduct(Sku,Rating,Stocks).xlsx", index=False)
+
+    # Статистика
+    success_count = len(df[df["rating"].notna()])
+    print(f"✅ Готово! Сохранено {len(df)} товаров")
+    print(f"📊 Из них с рейтингами: {success_count}")
+
+
+def main():
+    """Основная функция выполнения скрипта"""
+    print("🚀 Запуск парсера данных Ozon")
+
+    # 1. Получаем список всех товаров (product_id и offer_id)
+    print("\n🔍 Этап 1: Получение списка товаров")
+    products = get_all_products()
+    if not products:
+        print("❌ Не удалось получить список товаров")
+        return
+
+    # 2. Получаем детальную информацию по каждому товару
+    print("\n🔍 Этап 2: Получение детальной информации")
+    product_ids = [p["product_id"] for p in products]
+    products_info = get_products_info(product_ids)
+
+    # 3. Получаем рейтинги по SKU товаров
+    print("\n🔍 Этап 3: Получение рейтингов")
+    valid_skus = [p["SKU OZON"] for p in products_info if p.get("SKU OZON")]
+    ratings = get_ratings(valid_skus)
+
+    # 4. Добавляем рейтинги к основной информации
+    print("\n🔍 Этап 4: Объединение данных")
+    for product in products_info:
+        if product["SKU OZON"] in ratings:
+            product["rating"] = ratings[product["SKU OZON"]]
+
+    # 5. Сохраняем результаты в Excel
+    print("\n💾 Сохранение результатов...")
+    save_to_excel(products_info)
+
+
+if __name__ == "__main__":
+    main()
